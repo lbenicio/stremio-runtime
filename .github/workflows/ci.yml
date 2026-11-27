@@ -1,0 +1,145 @@
+name: Rust CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_VERSION: "1.99.1"
+
+jobs:
+  unit-tests:
+    name: Unit tests and coverage
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: llvm-tools-preview
+          cache: false
+
+      - name: Cache Rust build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-ci-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Run unit tests and collect coverage
+        id: coverage
+        shell: bash
+        run: |
+          mkdir -p coverage
+          set -o pipefail
+          cargo llvm-cov --locked --workspace --lcov --output-path coverage/lcov.info 2>&1 | tee coverage/test-output.log
+
+      - name: Generate browsable HTML coverage report
+        if: ${{ always() && hashFiles('coverage/lcov.info') != '' }}
+        continue-on-error: true
+        run: cargo llvm-cov report --html --output-dir coverage/html
+
+      - name: Upload coverage to Codecov
+        id: codecov
+        if: ${{ always() && hashFiles('coverage/lcov.info') != '' }}
+        continue-on-error: true
+        uses: codecov/codecov-action@v7
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage/lcov.info
+          flags: unittests
+          fail_ci_if_error: true
+
+      - name: Upload browsable coverage report
+        id: coverage_artifact
+        if: ${{ always() && hashFiles('coverage/html/index.html') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-coverage-report
+          path: coverage/html/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Write run summary
+        if: ${{ always() }}
+        shell: python
+        env:
+          TEST_OUTCOME: ${{ steps.coverage.outcome }}
+          CODECOV_OUTCOME: ${{ steps.codecov.outcome }}
+          COVERAGE_REPORT_URL: ${{ steps.coverage_artifact.outputs.artifact-url }}
+        run: |
+          import os
+          import re
+          from pathlib import Path
+
+          log_path = Path("coverage/test-output.log")
+          log = log_path.read_text(errors="replace") if log_path.exists() else ""
+          log = re.sub(r"\x1b\[[0-9;]*m", "", log)
+          results = re.findall(
+              r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored",
+              log,
+          )
+          passed = sum(int(result[0]) for result in results)
+          failed = sum(int(result[1]) for result in results)
+          ignored = sum(int(result[2]) for result in results)
+
+          found = hit = 0
+          lcov_path = Path("coverage/lcov.info")
+          if lcov_path.exists():
+              for line in lcov_path.read_text(errors="replace").splitlines():
+                  if line.startswith("LF:"):
+                      found += int(line[3:])
+                  elif line.startswith("LH:"):
+                      hit += int(line[3:])
+
+          test_outcome = os.environ.get("TEST_OUTCOME", "skipped")
+          test_status = "✅ Passed" if test_outcome == "success" else "❌ Failed"
+          test_counts = f"{passed} passed · {failed} failed · {ignored} ignored"
+          coverage = f"{hit / found * 100:.1f}% ({hit}/{found} lines)" if found else "Not generated"
+
+          codecov_outcome = os.environ.get("CODECOV_OUTCOME", "skipped")
+          if codecov_outcome == "success":
+              codecov_status = "✅ Uploaded"
+          elif codecov_outcome == "failure":
+              codecov_status = "⚠️ Upload failed; see the Codecov step"
+          else:
+              codecov_status = "➖ No report to upload"
+
+          report_url = os.environ.get("COVERAGE_REPORT_URL", "")
+          report = f"[Browse HTML coverage report]({report_url})" if report_url else "Unavailable"
+          summary = [
+              "# 🦀 Rust CI",
+              "",
+              "| Check | Result | Details |",
+              "| --- | --- | --- |",
+              f"| Unit tests | {test_status} | {test_counts} |",
+              f"| Line coverage | **{coverage}** | LLVM source coverage |",
+              f"| Codecov | {codecov_status} | `unittests` flag |",
+              f"| HTML report | {report} | Retained as a workflow artifact for 14 days |",
+              "",
+          ]
+          if codecov_outcome == "failure":
+              summary += [
+                  "> Codecov uploads may require the repository Actions secret `CODECOV_TOKEN`.",
+                  "",
+              ]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
+              output.write("\n".join(summary))

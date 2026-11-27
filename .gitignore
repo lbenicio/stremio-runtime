@@ -4,5 +4,6 @@
 /.release-cache
 /bundle
 /dist
+/coverage
 __pycache__/
 .DS_Store
