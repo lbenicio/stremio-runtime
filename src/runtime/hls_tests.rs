@@ -140,7 +140,7 @@ async fn serve(bytes: Bytes, subtitle_bytes: Bytes) -> (String, tokio::task::Joi
     (base, server)
 }
 async fn request(service: &HlsService, id: &str, rest: &str, query: &str, base: &str) -> Bytes {
-    let response = service.handle(id, rest, Some(query), base).await;
+    let response = service.handle(id, rest, Some(query), base, None).await;
     let status = response.status();
     let bytes = to_bytes(response.into_body(), SEGMENT_LIMIT).await.unwrap();
     assert_eq!(
@@ -394,7 +394,9 @@ async fn real_keyframe_video_and_aac_copy_segments_decode_and_keep_source_codec(
             "{status}"
         );
     }
-    let response = service.handle("copy", "burn", Some("id=0"), &base).await;
+    let response = service
+        .handle("copy", "burn", Some("id=0"), &base, None)
+        .await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let error: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap()).unwrap();

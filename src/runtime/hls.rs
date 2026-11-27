@@ -25,6 +25,7 @@ use url::{Url, form_urlencoded};
 
 use crate::media_probe::{
     HlsProbe, HlsSamples, HlsStream, probe_media, probe_samples, resolve_media_url,
+    resolve_media_url_for_request,
 };
 
 #[path = "hls_mp4.rs"]
@@ -100,7 +101,11 @@ struct Options {
 }
 
 impl Options {
-    fn parse(query: Option<&str>, base: &str) -> Result<Self, HlsError> {
+    fn parse(
+        query: Option<&str>,
+        base: &str,
+        request_host: Option<&str>,
+    ) -> Result<Self, HlsError> {
         let pairs: Vec<_> = form_urlencoded::parse(query.unwrap_or_default().as_bytes())
             .into_owned()
             .collect();
@@ -115,12 +120,16 @@ impl Options {
         let [input] = urls.as_slice() else {
             return Err(HlsError::Invalid("mediaURL is required"));
         };
-        let resolved = resolve_media_url(input, base)
+        let (resolved, rewritten) = resolve_media_url_for_request(input, base, request_host)
             .map_err(|_| HlsError::Invalid("Invalid HTTP(S) media URL"))?;
         let media_url = if input.to_ascii_lowercase().starts_with("http://")
             || input.to_ascii_lowercase().starts_with("https://")
         {
-            input.clone()
+            if rewritten {
+                resolved.to_string()
+            } else {
+                input.clone()
+            }
         } else {
             resolved.to_string()
         };
@@ -149,7 +158,9 @@ impl Options {
             return Err(HlsError::Invalid("Unsupported hardware conversion profile"));
         }
         let mut canonical = form_urlencoded::Serializer::new(String::new());
-        canonical.append_pair("mediaURL", &media_url);
+        // Keep the client-facing URL in generated playlists. A later request can
+        // reapply the same-host rewrite if the in-memory converter has expired.
+        canonical.append_pair("mediaURL", if rewritten { input } else { &media_url });
         for (key, value) in &pairs {
             if key != "mediaURL" {
                 canonical.append_pair(key, value);
@@ -238,6 +249,7 @@ impl HlsService {
         id: &str,
         query: Option<&str>,
         base: &str,
+        request_host: Option<&str>,
     ) -> Result<Arc<Converter>, HlsError> {
         if self.inner.stopping.load(Ordering::Acquire) {
             return Err(HlsError::Cancelled);
@@ -255,7 +267,7 @@ impl HlsService {
             converter.touch();
             return Ok(converter.clone());
         }
-        let options = Options::parse(query, base)?;
+        let options = Options::parse(query, base, request_host)?;
         if sessions.len() >= SESSION_LIMIT {
             let oldest = sessions
                 .iter()
@@ -284,8 +296,9 @@ impl HlsService {
         rest: &str,
         query: Option<&str>,
         base: &str,
+        request_host: Option<&str>,
     ) -> Response {
-        let converter = match self.converter(id, query, base).await {
+        let converter = match self.converter(id, query, base, request_host).await {
             Ok(converter) => converter,
             Err(error) => return error_response(1, "create hls converter", error),
         };
@@ -1615,13 +1628,14 @@ mod tests {
             .append_pair("videoCodecs", "h264")
             .append_pair("videoCodecs", "hevc")
             .finish();
-        let options = Options::parse(Some(&query), "http://localhost:11470").unwrap();
+        let options = Options::parse(Some(&query), "http://localhost:11470", None).unwrap();
         assert_eq!(options.media_url, source);
         assert_eq!(options.video_codecs, vec!["h264", "hevc"]);
         assert!(
             Options::parse(
                 Some("mediaURL=file%3A%2F%2FC%3A%2Fmovie.mp4"),
-                "http://localhost"
+                "http://localhost",
+                None
             )
             .is_err()
         );

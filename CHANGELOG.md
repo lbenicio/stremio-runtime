@@ -16,6 +16,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
   with converted output capped at 1080p30.
 - Docker Compose and Kubernetes guidance for passing the Pi codec devices into the server.
 
+### Fixed
+
+- Route self-hosted media URLs through the runtime's internal HTTP address during HLS
+  probing and conversion, avoiding failed callbacks through an unreachable external ingress.
+
 ## [0.2.0] - 2026-11-12
 
 ### Added

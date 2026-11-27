@@ -3,7 +3,7 @@ use std::{ffi::OsString, fmt, process::Stdio, time::Duration};
 use axum::{
     Json,
     extract::{RawQuery, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header::HOST},
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
@@ -103,6 +103,7 @@ impl IntoResponse for ProbeError {
 
 pub(super) async fn probe(
     State(state): State<AppState>,
+    headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
     let urls = super::query_values(raw_query.as_deref(), "url");
@@ -110,7 +111,8 @@ pub(super) async fn probe(
         return ProbeError::InvalidInput.into_response();
     };
     let base = state.base_url.read().await.clone();
-    let url = match resolve_media_url(input, &base) {
+    let request_host = headers.get(HOST).and_then(|value| value.to_str().ok());
+    let (url, _) = match resolve_media_url_for_request(input, &base, request_host) {
         Ok(url) => url,
         Err(error) => return error.into_response(),
     };
@@ -160,6 +162,49 @@ pub(super) fn resolve_media_url(input: &str, base: &str) -> Result<Url, ProbeErr
         return Err(ProbeError::InvalidInput);
     }
     Ok(url)
+}
+
+pub(super) fn resolve_media_url_for_request(
+    input: &str,
+    base: &str,
+    request_host: Option<&str>,
+) -> Result<(Url, bool), ProbeError> {
+    let mut url = resolve_media_url(input, base)?;
+    let Some(request_host) = request_host else {
+        return Ok((url, false));
+    };
+    let Ok(request_authority) = Url::parse(&format!("http://{request_host}")) else {
+        return Ok((url, false));
+    };
+    if !request_authority
+        .host_str()
+        .zip(url.host_str())
+        .is_some_and(|(request, media)| request.eq_ignore_ascii_case(media))
+    {
+        return Ok((url, false));
+    }
+
+    let media_port = url.port_or_known_default();
+    let same_port = match request_authority.port() {
+        Some(request_port) => media_port == Some(request_port),
+        None => matches!(media_port, Some(80 | 443)),
+    };
+    if !same_port {
+        return Ok((url, false));
+    }
+
+    let Ok(internal_base) = Url::parse(base) else {
+        return Ok((url, false));
+    };
+    let mut internal_url = url.clone();
+    if internal_url.set_scheme(internal_base.scheme()).is_err()
+        || internal_url.set_host(internal_base.host_str()).is_err()
+        || internal_url.set_port(internal_base.port()).is_err()
+    {
+        return Ok((url, false));
+    }
+    url = internal_url;
+    Ok((url, true))
 }
 
 pub(super) fn ffprobe_executable() -> OsString {

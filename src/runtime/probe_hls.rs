@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, time::Instant};
 use axum::{
     Json,
     extract::{RawQuery, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header::HOST},
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
@@ -11,7 +11,8 @@ use serde_json::{Map, Value, json};
 use tokio::{process::Command, sync::Mutex};
 
 use super::{
-    AppState, Limits, PROBE_SLOTS, ProbeError, ffprobe_executable, resolve_media_url, run_command,
+    AppState, Limits, PROBE_SLOTS, ProbeError, ffprobe_executable, resolve_media_url,
+    resolve_media_url_for_request, run_command,
 };
 
 const HLS_PROBE_LIMITS: Limits = Limits {
@@ -110,6 +111,7 @@ pub(crate) fn error_response(error: ProbeError) -> Response {
 
 pub(crate) async fn hls_probe(
     State(state): State<AppState>,
+    headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
     let urls = crate::query_values(raw_query.as_deref(), "mediaURL");
@@ -117,7 +119,12 @@ pub(crate) async fn hls_probe(
         return error_response(ProbeError::InvalidInput);
     };
     let base = state.base_url.read().await.clone();
-    let mut result = match probe_media(input, &base).await {
+    let request_host = headers.get(HOST).and_then(|value| value.to_str().ok());
+    let (url, _) = match resolve_media_url_for_request(input, &base, request_host) {
+        Ok(url) => url,
+        Err(error) => return error_response(error),
+    };
+    let mut result = match probe_media(url.as_str(), &base).await {
         Ok(result) => result,
         Err(error) => return error_response(error),
     };
@@ -125,10 +132,6 @@ pub(crate) async fn hls_probe(
         .iter()
         .any(|value| !value.is_empty())
     {
-        let url = match resolve_media_url(input, &base) {
-            Ok(url) => url,
-            Err(error) => return error_response(error),
-        };
         result.samples = match super::samples::probe_samples(&url, &result).await {
             Ok(samples) => samples,
             Err(error) => return error_response(error),

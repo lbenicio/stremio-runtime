@@ -1041,13 +1041,15 @@ mod media_hls;
 
 async fn hls_path(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath((id, rest)): AxumPath<(String, String)>,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
     let base = state.base_url.read().await.clone();
+    let request_host = headers.get(HOST).and_then(|value| value.to_str().ok());
     state
         .hls
-        .handle(&id, &rest, raw_query.as_deref(), &base)
+        .handle(&id, &rest, raw_query.as_deref(), &base, request_host)
         .await
 }
 
