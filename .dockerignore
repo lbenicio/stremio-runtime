@@ -1,0 +1,11 @@
+.git
+.github
+.release-cache
+.stremio-service-cache
+target
+bundle
+dist
+tests
+docs
+scripts
+*.md

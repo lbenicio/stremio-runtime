@@ -33,6 +33,8 @@ independent implementation rather than an officially documented service API.
 - Core torrent streaming and all P0 desktop playback routes are working.
 - Current Stremio Web's HLSv2 probe and on-demand H.264/AAC conversion are implemented,
   including seeking, multiple audio tracks, channel downmixing, and embedded subtitles.
+- The Docker image supports Raspberry Pi 4 V4L2 H.264 acceleration when the host codec
+  devices are passed into the container; see [Pi 4 setup](docs/raspberry-pi-4.md).
 - Casting, archive sources, legacy HLS routes, and other P1/P2 features remain incomplete.
 - Behaviour may diverge from the original in untested edge cases.
 
@@ -59,6 +61,13 @@ Standalone release archives include the runtime, FFmpeg, and FFprobe for Windows
 Linux, and macOS on x64 and ARM64. Extract the whole archive, run the runtime, and open
 its announced URL to launch current Stremio Web with that streaming server selected.
 See [standalone releases](docs/standalone-releases.md) for requirements and the release workflow.
+
+## Docker
+
+Build and start the multi-user runtime with `docker compose up --build -d`. The image
+contains FFmpeg and FFprobe and publishes port 11470. For Raspberry Pi 4 hardware H.264
+transcoding, add the device and video-group override described in
+[Pi 4 setup](docs/raspberry-pi-4.md).
 
 Native desktop playback through MPV uses its own decoders. Browser playback uses FFprobe
 to inspect media and FFmpeg for HLS conversion when needed. The tools are discovered through

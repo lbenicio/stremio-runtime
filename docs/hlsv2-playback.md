@@ -2,7 +2,7 @@
 
 The runtime implements the HLSv2 conversion routes used by current Stremio Web. Each converter exposes one video rendition, separate audio renditions, and supported text subtitle renditions. Video and audio decisions are independent: compatible video can be remuxed while DTS, AC3, PCM, multichannel audio, or another incompatible audio track is converted to AAC.
 
-Media must be HTTP(S), seekable, have a known positive duration, and be no longer than seven days. Relative URLs resolve against the advertised runtime address, including its selected port. Absolute signed source URLs retain their original bytes. Live streams and hardware conversion profiles are unsupported. The source server must provide reliable byte ranges for efficient seeking; playback does not preconvert the entire file.
+Media must be HTTP(S), seekable, have a known positive duration, and be no longer than seven days. Relative URLs resolve against the advertised runtime address, including its selected port. Absolute signed source URLs retain their original bytes. Live streams are unsupported. The Raspberry Pi 4 `rpi4-v4l2m2m` profile is available when detected; other hardware conversion profiles are unsupported. The source server must provide reliable byte ranges for efficient seeking; playback does not preconvert the entire file.
 
 ## Converter options
 
@@ -16,7 +16,7 @@ Create a converter by requesting `/hlsv2/{id}/master.m3u8?mediaURL=...`. IDs con
 | `maxAudioChannels` | Positive integer up to 32; default 2. Converted audio is downmixed to this limit. |
 | `maxWidth` | Positive integer up to 7680; reduced to an even width while preserving aspect ratio. Required scaling converts video. |
 | `forceTranscoding` | A nonempty value converts both video and audio. Omit it to allow copying. |
-| `profile` | Empty, `none`, `software`, and `cpu` use software conversion. Other profiles return a creation error. |
+| `profile` | Empty, `none`, `software`, and `cpu` use software conversion. `rpi4-v4l2m2m` enables the detected Pi 4 V4L2 H.264 decoder/encoder. Other profiles return a creation error. |
 
 ## Copying and conversion
 
@@ -26,7 +26,7 @@ HEVC copying is restricted to MP4 with validated closed-GOP sample timing. The o
 
 Copied video clips use actual packet presentation timestamps to discard packets outside the segment. Complete MP4 tables additionally provide exact sample counts. Matroska never infers VFR sample counts from nominal frame rate. A canonical initialization header and the MP4 edit-list offset preserve B-frame reorder timing across out-of-order seeks. The initial copied-video request may read the first short GOP to establish that header, then reads the requested GOP directly.
 
-Converted video uses libx264, baseline H264, no B frames, an integer source frame rate capped at 60 fps, and a fixed 90 kHz track timebase. Converted audio uses AAC at 48 kHz. Audio begins on the source timeline: delayed starts become silence, and audio ending before the video is padded with silence through the advertised VOD duration. AAC is copied only when a complete packet table proves it covers the VOD timeline and there is no material start offset; otherwise it is converted.
+Converted video uses libx264, baseline H264, no B frames, an integer source frame rate capped at 60 fps, and a fixed 90 kHz track timebase. The Pi 4 profile uses `h264_v4l2m2m`, caps output to 1080p30, and only hardware-decodes H.264 input; HEVC decode and audio conversion remain software operations. Converted audio uses AAC at 48 kHz. Audio begins on the source timeline: delayed starts become silence, and audio ending before the video is padded with silence through the advertised VOD duration. AAC is copied only when a complete packet table proves it covers the VOD timeline and there is no material start offset; otherwise it is converted.
 
 Playlists are HLS version7 VOD, start at sequence 1, include a short final segment and `EXT-X-ENDLIST`, and support arbitrary segment order. Converted tracks use approximately four-second segments. Copied video follows keyframes, with a maximum twelve-second segment. Text subtitles use absolute video timestamps and clip overlapping cues to each segment.
 

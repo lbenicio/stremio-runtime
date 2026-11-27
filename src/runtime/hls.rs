@@ -96,6 +96,7 @@ struct Options {
     video_codecs: Vec<String>,
     audio_codecs: Vec<String>,
     force: bool,
+    raspberry_pi_4_v4l2m2m: bool,
 }
 
 impl Options {
@@ -138,13 +139,14 @@ impl Options {
         };
         let max_audio_channels = positive("maxAudioChannels", 32)?.unwrap_or(2);
         let max_width = positive("maxWidth", 7680)?.map(|width| (width / 2 * 2).max(2));
-        if values("profile")
-            .iter()
-            .any(|profile| !matches!(profile.as_str(), "" | "none" | "software" | "cpu"))
-        {
-            return Err(HlsError::Invalid(
-                "Hardware conversion profiles are not supported",
-            ));
+        let profiles = values("profile");
+        if profiles.iter().any(|profile| {
+            !matches!(
+                profile.as_str(),
+                "" | "none" | "software" | "cpu" | "rpi4-v4l2m2m"
+            )
+        }) {
+            return Err(HlsError::Invalid("Unsupported hardware conversion profile"));
         }
         let mut canonical = form_urlencoded::Serializer::new(String::new());
         canonical.append_pair("mediaURL", &media_url);
@@ -163,8 +165,21 @@ impl Options {
             force: values("forceTranscoding")
                 .iter()
                 .any(|value| !value.is_empty()),
+            raspberry_pi_4_v4l2m2m: profiles.iter().any(|profile| profile == "rpi4-v4l2m2m"),
         })
     }
+}
+
+static RASPBERRY_PI_4_V4L2M2M_AVAILABLE: OnceCell<bool> = OnceCell::const_new();
+
+pub(crate) async fn raspberry_pi_4_v4l2m2m_available() -> bool {
+    *RASPBERRY_PI_4_V4L2M2M_AVAILABLE
+        .get_or_init(|| async {
+            Path::new("/dev/video10").exists()
+                && Path::new("/dev/video11").exists()
+                && process::can_encode_h264_v4l2m2m().await
+        })
+        .await
 }
 
 struct ServiceInner {
@@ -1337,6 +1352,15 @@ fn clip_arguments(
         0.0
     };
     let mut arguments = input_arguments(&options.media_url, Some(segment.start - lookback));
+    if options.raspberry_pi_4_v4l2m2m
+        && stream.track == "video"
+        && stream.codec == "h264"
+        && !copy_video
+    {
+        if let Some(input) = arguments.iter().position(|argument| argument == "-i") {
+            arguments.splice(input..input, strings(&["-c:v", "h264_v4l2m2m"]));
+        }
+    }
     arguments.extend(strings(&[
         "-map",
         &format!("0:{}", stream.index),
@@ -1366,37 +1390,57 @@ fn clip_arguments(
                     arguments.extend(strings(&["-tag:v", "hvc1"]));
                 }
             } else {
+                let max_fps = if options.raspberry_pi_4_v4l2m2m {
+                    30.0
+                } else {
+                    60.0
+                };
                 let fps = stream
                     .frame_rate()
                     .filter(|fps| fps.is_finite() && *fps > 0.0)
                     .unwrap_or(30.0)
-                    .min(60.0)
+                    .min(max_fps)
                     .round()
                     .max(1.0);
-                arguments.extend(strings(&[
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "veryfast",
-                    "-crf",
-                    "20",
-                    "-profile:v",
-                    "baseline",
-                    "-level:v",
-                    "5.1",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-bf",
-                    "0",
-                    "-sc_threshold",
-                    "0",
-                    "-r",
-                    &format!("{fps:.6}"),
-                    "-g",
-                    &((fps * SEGMENT_SECONDS).round() as u32).max(1).to_string(),
-                    "-threads",
-                    "2",
-                ]));
+                if options.raspberry_pi_4_v4l2m2m {
+                    arguments.extend(strings(&[
+                        "-c:v",
+                        "h264_v4l2m2m",
+                        "-b:v",
+                        "4M",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-r",
+                        &format!("{fps:.6}"),
+                        "-g",
+                        &((fps * SEGMENT_SECONDS).round() as u32).max(1).to_string(),
+                    ]));
+                } else {
+                    arguments.extend(strings(&[
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "veryfast",
+                        "-crf",
+                        "20",
+                        "-profile:v",
+                        "baseline",
+                        "-level:v",
+                        "5.1",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-bf",
+                        "0",
+                        "-sc_threshold",
+                        "0",
+                        "-r",
+                        &format!("{fps:.6}"),
+                        "-g",
+                        &((fps * SEGMENT_SECONDS).round() as u32).max(1).to_string(),
+                        "-threads",
+                        "2",
+                    ]));
+                }
                 let mut filters = Vec::new();
                 if let Some(burn) = burn {
                     filters.push(format!("setpts=PTS+{:.6}/TB", segment.start));
@@ -1408,12 +1452,19 @@ fn clip_arguments(
                     filters.push(format!("setpts=PTS-{:.6}/TB", segment.start));
                 }
                 if let (Some(width), Some(height)) = (stream.width(), stream.height()) {
-                    let out_width = options.max_width.unwrap_or(width).min(width) / 2 * 2;
-                    let out_height = ((f64::from(height) * f64::from(out_width) / f64::from(width))
-                        .round() as u32
-                        / 2
-                        * 2)
-                    .max(2);
+                    let mut scale = (f64::from(options.max_width.unwrap_or(width).min(width))
+                        / f64::from(width))
+                    .min(1.0);
+                    if options.raspberry_pi_4_v4l2m2m {
+                        scale = scale
+                            .min(1920.0 / f64::from(width))
+                            .min(1080.0 / f64::from(height))
+                            .min(1.0);
+                    }
+                    let mut out_width = (f64::from(width) * scale).round() as u32;
+                    let mut out_height = (f64::from(height) * scale).round() as u32;
+                    out_width = (out_width / 2 * 2).max(2);
+                    out_height = (out_height / 2 * 2).max(2);
                     if out_width != width || out_height != height {
                         filters.push(format!("scale={out_width}:{out_height}"));
                     }

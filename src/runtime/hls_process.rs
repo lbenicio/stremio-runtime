@@ -35,6 +35,42 @@ pub(super) fn executable() -> OsString {
     OsString::from("ffmpeg")
 }
 
+pub(super) async fn can_encode_h264_v4l2m2m() -> bool {
+    let mut command = Command::new(executable());
+    command
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=30",
+            "-frames:v",
+            "30",
+            "-an",
+            "-c:v",
+            "h264_v4l2m2m",
+            "-b:v",
+            "500k",
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), child.wait()).await,
+        Ok(Ok(status)) if status.success()
+    )
+}
+
 struct ChildGuard(Option<Child>);
 
 impl ChildGuard {

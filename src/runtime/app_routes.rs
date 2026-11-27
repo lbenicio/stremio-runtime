@@ -120,11 +120,17 @@ async fn casting() -> Json<Value> {
 
 async fn device_info(State(state): State<AppState>) -> Json<Value> {
     let values = state.settings.values.read().await;
-    let profiles = values
+    let mut profiles = values
         .get("allTranscodeProfiles")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    drop(values);
+    if media_hls::raspberry_pi_4_v4l2m2m_available().await
+        && !profiles.iter().any(|profile| profile == "rpi4-v4l2m2m")
+    {
+        profiles.push(json!("rpi4-v4l2m2m"));
+    }
     let accel: Value = if profiles.is_empty() {
         json!(false)
     } else {
@@ -243,13 +249,28 @@ async fn local_addon_dispatch(
     )))
 }
 
-async fn hwaccel_profiler(State(state): State<AppState>) -> Json<Value> {
+async fn hwaccel_profiler(State(state): State<AppState>) -> Response {
     let values = state.settings.values.read().await;
-    let profiles = values
+    let mut profiles = values
         .get("allTranscodeProfiles")
+        .and_then(Value::as_array)
         .cloned()
-        .unwrap_or_else(|| json!([]));
-    Json(profiles)
+        .unwrap_or_default();
+    drop(values);
+    if media_hls::raspberry_pi_4_v4l2m2m_available().await
+        && !profiles.iter().any(|profile| profile == "rpi4-v4l2m2m")
+    {
+        profiles.push(json!("rpi4-v4l2m2m"));
+    }
+    if profiles.is_empty() {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "No viable hardware acceleration profiles detected",
+        )
+            .into_response()
+    } else {
+        Json(json!(profiles)).into_response()
+    }
 }
 
 async fn get_https() -> (StatusCode, &'static str) {
