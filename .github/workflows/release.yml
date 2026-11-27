@@ -1,4 +1,4 @@
-name: Standalone runtime bundles
+name: Runtime release
 
 on:
   pull_request:
@@ -6,26 +6,24 @@ on:
       - "src/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "CHANGELOG.md"
+      - "Dockerfile"
       - "scripts/**"
-      - ".github/workflows/standalone-releases.yml"
+      - ".github/workflows/release.yml"
   push:
-    tags: ["v*"]
+    tags: ["[0-9]*"]
   workflow_dispatch:
     inputs:
-      publish:
-        description: Publish assets to an existing v* tag (otherwise upload workflow artifacts only)
-        type: boolean
-        default: false
-      tag:
-        description: Existing v* tag to build; required when publish is true
+      version:
+        description: Exact X.Y.Z version in Cargo.toml and CHANGELOG.md
+        required: true
         type: string
-        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: standalone-runtime-${{ github.ref }}-${{ inputs.tag }}
+  group: runtime-release-${{ github.ref }}-${{ inputs.version }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -40,7 +38,8 @@ jobs:
       ref: ${{ steps.version.outputs.ref }}
       version: ${{ steps.version.outputs.version }}
       publish: ${{ steps.version.outputs.publish }}
-      tag: ${{ steps.version.outputs.tag }}
+      tag_exists: ${{ steps.version.outputs.tag_exists }}
+      release_notes: ${{ steps.version.outputs.release_notes }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -50,27 +49,90 @@ jobs:
         id: version
         shell: python
         env:
-          REQUESTED_TAG: ${{ inputs.tag }}
-          REQUESTED_PUBLISH: ${{ inputs.publish }}
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
-          import os, re, subprocess, tomllib
+          import os, re, subprocess, tomllib, uuid
           from pathlib import Path
-          tagged = os.environ["GITHUB_REF_TYPE"] == "tag"
-          tag = os.environ["GITHUB_REF_NAME"] if tagged else os.environ.get("REQUESTED_TAG", "")
-          publish = tagged or os.environ.get("REQUESTED_PUBLISH") == "true"
-          if publish and not tag:
-              raise SystemExit("Publishing requires an existing v* tag")
-          if tag and not re.fullmatch(r"v[0-9][A-Za-z0-9.+-]*", tag):
-              raise SystemExit("Tag must start with v followed by a version number")
-          ref = "refs/tags/" + tag if tag else os.environ["GITHUB_SHA"]
-          commit = subprocess.check_output(["git", "rev-parse", "--verify", ref + "^{commit}"], text=True).strip()
-          manifest = subprocess.check_output(["git", "show", commit + ":Cargo.toml"], text=True)
-          runtime_version = tomllib.loads(manifest)["package"]["version"]
-          if tag and tag != "v" + runtime_version:
-              raise SystemExit("Release tag must match Cargo.toml version")
-          version = tag[1:] if tag else runtime_version + "-dev." + commit[:8]
+          event = os.environ["GITHUB_EVENT_NAME"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          publish = event != "pull_request"
+
+          if not publish:
+              commit = os.environ["GITHUB_SHA"]
+              manifest = Path("Cargo.toml").read_text()
+              version = tomllib.loads(manifest)["package"]["version"]
+              tag_exists = False
+              notes = ""
+          else:
+              if event == "push":
+                  version = os.environ["GITHUB_REF_NAME"].strip()
+              elif event == "workflow_dispatch":
+                  version = os.environ.get("REQUESTED_VERSION", "").strip()
+                  if not version:
+                      raise SystemExit("Release version is missing; provide the X.Y.Z version from CHANGELOG.md.")
+                  if os.environ["GITHUB_REF"] != "refs/heads/main":
+                      raise SystemExit("Manual releases must be dispatched from the main branch.")
+              else:
+                  raise SystemExit(f"Unsupported release event: {event}")
+
+              if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+                  raise SystemExit(f"Invalid release version {version!r}; expected X.Y.Z without a v prefix.")
+
+              tag_result = subprocess.run(
+                  ["git", "rev-parse", "--verify", f"refs/tags/{version}^{{commit}}"],
+                  capture_output=True, text=True,
+              )
+              tag_exists = tag_result.returncode == 0
+              if event == "push" and not tag_exists:
+                  raise SystemExit(f"Release tag {version} is not available in this checkout.")
+              commit = tag_result.stdout.strip() if tag_exists else os.environ["GITHUB_SHA"]
+
+              manifest = subprocess.check_output(["git", "show", f"{commit}:Cargo.toml"], text=True)
+              runtime_version = tomllib.loads(manifest)["package"]["version"]
+              if version != runtime_version:
+                  raise SystemExit(
+                      f"Release version {version} does not match Cargo.toml version {runtime_version}."
+                  )
+
+              changelog = subprocess.check_output(["git", "show", f"{commit}:CHANGELOG.md"], text=True)
+              lines = changelog.splitlines()
+              entry_pattern = re.compile(r"^## \[([0-9]+\.[0-9]+\.[0-9]+)\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$")
+              entries = [i for i, line in enumerate(lines) if entry_pattern.fullmatch(line)]
+              selected = [i for i in entries if entry_pattern.fullmatch(lines[i]).group(1) == version]
+              if not selected:
+                  raise SystemExit(
+                      f"Version {version} is missing from CHANGELOG.md; add a dated '## [{version}] - YYYY-MM-DD' entry."
+                  )
+              if len(selected) != 1:
+                  raise SystemExit(f"CHANGELOG.md contains more than one entry for version {version}.")
+
+              start = selected[0] + 1
+              end = next((i for i in range(start, len(lines)) if lines[i].startswith("## ")), len(lines))
+              notes = "\n".join(lines[start:end]).strip()
+              if not notes:
+                  raise SystemExit(f"CHANGELOG.md entry for version {version} is empty.")
+
+              release_tags = subprocess.check_output(
+                  ["gh", "api", "--paginate", "--jq", ".[].tag_name", f"repos/{repo}/releases?per_page=100"],
+                  text=True,
+              ).splitlines()
+              existing = next((tag for tag in release_tags if tag.removeprefix("v") == version), None)
+              if existing:
+                  raise SystemExit(f"GitHub release for version {version} already exists (tag {existing}).")
+
+              if not os.environ.get("DOCKERHUB_USERNAME") or not os.environ.get("DOCKERHUB_TOKEN"):
+                  raise SystemExit(
+                      "Docker publishing needs repository Actions secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN."
+                  )
+
+          delimiter = "RELEASE_NOTES_" + uuid.uuid4().hex
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              output.write(f"ref={commit}\nversion={version}\npublish={str(publish).lower()}\ntag={tag}\n")
+              output.write(f"ref={commit}\nversion={version}\npublish={str(publish).lower()}\ntag_exists={str(tag_exists).lower()}\n")
+              if notes:
+                  output.write(f"release_notes<<{delimiter}\n{notes}\n{delimiter}\n")
 
   build:
     needs: prepare
@@ -225,8 +287,63 @@ jobs:
           compression-level: 0
           retention-days: 14
 
-  release:
+  docker:
     needs: [prepare, build]
+    if: needs.prepare.outputs.publish == 'true'
+    name: Publish multi-architecture Docker image
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+          persist-credentials: false
+      - name: Resolve image references
+        id: image
+        run: |
+          echo "ghcr_image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          echo "dockerhub_image=docker.io/lbenicio/stremio-server" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Prepare image tags and labels
+        id: metadata
+        uses: docker/metadata-action@v5
+        with:
+          images: |
+            ${{ steps.image.outputs.ghcr_image }}
+            ${{ steps.image.outputs.dockerhub_image }}
+          tags: |
+            type=raw,value=${{ needs.prepare.outputs.version }}
+            type=raw,value=latest
+      - name: Build and publish image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.metadata.outputs.tags }}
+          labels: ${{ steps.metadata.outputs.labels }}
+          cache-from: type=gha,scope=stremio-runtime-release
+          cache-to: type=gha,scope=stremio-runtime-release,mode=max
+
+  release:
+    needs: [prepare, build, docker]
     if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     permissions:
@@ -242,12 +359,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_REF: ${{ needs.prepare.outputs.ref }}
+          RELEASE_TAG_EXISTS: ${{ needs.prepare.outputs.tag_exists }}
+          RELEASE_NOTES: ${{ needs.prepare.outputs.release_notes }}
         run: |
           set -euo pipefail
-          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            release_args=(--verify-tag --generate-notes)
-            if [[ "$RELEASE_TAG" == *-* ]]; then release_args+=(--prerelease); fi
-            gh release create "$RELEASE_TAG" "${release_args[@]}"
+          printf '%s\n' "$RELEASE_NOTES" > release-notes.md
+          release_args=(--title "v${RELEASE_VERSION}" --notes-file release-notes.md)
+          if [[ "$RELEASE_TAG_EXISTS" == "true" ]]; then
+            release_args+=(--verify-tag)
+          else
+            release_args+=(--target "$RELEASE_REF")
           fi
-          gh release upload "$RELEASE_TAG" dist/*
+          gh release create "$RELEASE_VERSION" dist/* "${release_args[@]}"

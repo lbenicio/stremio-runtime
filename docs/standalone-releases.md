@@ -56,17 +56,27 @@ depending on a third-party binary provider to retain matching codec sources.
 
 ## Build or publish
 
-The `Standalone runtime bundles` workflow builds all six platforms, runs the Rust
-tests, checks executable architectures and dependency closure, exercises H.264/AAC
-encoding/probing, visible ASS burn-in and fMP4 HLS decoding, and starts the packaged runtime to verify
-its heartbeat, adjacent FFprobe discovery, and an HTTP-to-HLS conversion.
+The `Runtime release` workflow builds all six platforms, runs the Rust tests,
+checks executable architectures and dependency closure, exercises H.264/AAC
+encoding/probing, visible ASS burn-in and fMP4 HLS decoding, and starts the packaged
+runtime to verify its heartbeat, adjacent FFprobe discovery, and an HTTP-to-HLS conversion.
 
-A manual run with `publish=false` uploads workflow artifacts only. A `v*` tag push
-publishes the verified ZIP/tar.gz archives and archive checksums after all six jobs
-succeed. Manual publication requires `publish=true` and an existing version tag.
-The tag must match `Cargo.toml`, including any prerelease suffix. Publication uses
-the workflow's GitHub token; extra secrets are unnecessary. Existing release
-assets are not silently overwritten.
+To publish, add a dated `## [X.Y.Z] - YYYY-MM-DD` section to `CHANGELOG.md` and
+set the package version in `Cargo.toml` to the same `X.Y.Z`. Then push a tag named
+`X.Y.Z` or manually dispatch the workflow from `main` with that version. The
+workflow stops before building if the changelog entry is missing or empty, the
+version differs from `Cargo.toml`, or a GitHub release for that version already
+exists. The GitHub release is named `vX.Y.Z`, uses the plain `X.Y.Z` tag, and its
+description is the matching changelog section. All six platform archives and
+checksums are attached to the release.
+
+After the native bundles pass, the workflow builds and publishes a multi-platform
+`linux/amd64` and `linux/arm64` image tagged `X.Y.Z` and `latest` to both
+`ghcr.io/<owner>/<repository>` and `docker.io/lbenicio/stremio-server`.
+Create that Docker Hub repository first and configure the repository Actions
+secrets `DOCKERHUB_USERNAME` (with access to `lbenicio/stremio-server`) and
+`DOCKERHUB_TOKEN`. The workflow uses `GITHUB_TOKEN` for GHCR; a personal GHCR
+package starts private unless its visibility is changed in the package settings.
 
 For a local source build, use a security-patched Python 3.10+ (with `tomli==2.3.0`
 on Python 3.10), Rust 1.99.1, a native C toolchain,
