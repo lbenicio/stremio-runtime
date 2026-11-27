@@ -1,0 +1,50 @@
+# Changelog
+
+All notable changes to this project are documented here.
+
+This changelog follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
+and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- A multi-stage Docker image and Compose setup for the multi-user runtime, with FFmpeg and
+  FFprobe included and the service running as a non-root user.
+- Raspberry Pi 4 V4L2 H.264 acceleration discovery and transcoding through the
+  `rpi4-v4l2m2m` profile. The profile uses hardware H.264 decode/encode when available,
+  with converted output capped at 1080p30.
+- Docker Compose and Kubernetes guidance for passing the Pi codec devices into the server.
+
+## [0.2.0] - 2026-11-12
+
+### Added
+
+- Stremio Web HLSv2 media probing and on-demand playback, including seeking, video and
+  audio renditions, subtitles, and H.264/AAC conversion.
+- Bounded asynchronous MP4 and Matroska media probing and sample timing reads.
+- Standalone runtime release packaging for Windows, Linux, and macOS on x64 and ARM64,
+  with bundled FFmpeg/FFprobe tools and release validation.
+
+### Changed
+
+- Ported transactional cache settings and safer streaming response headers.
+- Updated the torrent engine and kept long proxy media responses alive.
+- Improved native release build prerequisites, FFmpeg 9 capability handling, packaged
+  version checks, macOS deployment validation, and Linux CI bundle metadata.
+
+## [0.1.0] - 2026-04-30
+
+### Added
+
+- Rust implementation of the Stremio streaming service contract, including torrent
+  streaming, file selection, stream ownership, cache management, and multi-user mode.
+- Downloader API support and a local-files add-on for indexing and streaming local media.
+- HTTP proxying with redirects and playlist rewriting, subtitle proxy routes, and the
+  OpenSubtitles hash endpoint.
+- Media probing, randomized port selection, and Stremio-compatible runtime announcements.
+
+### Fixed
+
+- Improved torrent startup and streaming error handling, DHT port reuse, and single-user
+  loopback address advertisement.
