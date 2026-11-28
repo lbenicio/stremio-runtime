@@ -545,9 +545,9 @@ idle eviction, process limits, deadlines, and output limits bound resource use.
 
 The implementation currently supports finite-duration HTTP(S) media and relative
 runtime streaming URLs. Live/unknown-duration media, hardware profiles, and the
-older root-level HLS compatibility routes below remain unsupported. Current Web's
-optional `/subtitleSignature` request is also unsupported, as in the supplied
-upstream bundle; the player handles its absence and continues subtitle playback.
+older root-level HLS compatibility routes below remain unsupported. Current
+Stremio Web optionally requests `/subtitleSignature`; the supplied upstream
+`server.js` also leaves it unsupported, and the player continues when it is absent.
 
 See [HLSv2 probe API](docs/hlsv2-api.md) and [HLSv2 playback](docs/hlsv2-playback.md)
 for query parameters, routes, response models, copying rules, error codes, and

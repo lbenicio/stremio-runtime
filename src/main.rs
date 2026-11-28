@@ -697,7 +697,7 @@ async fn shutdown_signal() {
 
 fn init_logging() {
     let filter = std::env::var("RUST_LOG")
-        .unwrap_or_else(|_| "stremio_service_rs=debug,librqbit=info,tower_http=warn".to_string());
+        .unwrap_or_else(|_| "stremio_runtime=debug,librqbit=info,tower_http=warn".to_string());
     let (non_blocking_writer, guard) = tracing_appender::non_blocking(std::io::stdout());
     let _ = LOG_GUARD.set(guard);
     tracing_subscriber::fmt()

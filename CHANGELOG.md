@@ -7,6 +7,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-11-28
+
 ### Added
 
 - A continuous `stremio-worker` crawler for all Cinemeta Popular pages and optional TMDB Popular
@@ -28,6 +30,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 - Route self-hosted media URLs through the runtime's internal HTTP address during HLS
   probing and conversion, avoiding failed callbacks through an unreachable external ingress.
+- Treat temporary FFprobe source failures as retryable HTTP 503 responses with `Retry-After`,
+  instead of reporting torrent streams waiting for pieces as internal server errors.
 
 ## [0.2.0] - 2026-11-12
 

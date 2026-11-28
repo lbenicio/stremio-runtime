@@ -93,15 +93,24 @@ sample table returns a probe error rather than invented keyframe positions.
 
 FFprobe is selected through `STREMIO_FFPROBE_PATH`, beside the runtime executable,
 then on PATH. HLS probes share the two-process concurrency limit with legacy
-probes and have a 60-second deadline, 4 MiB stdout limit, and 64 KiB stderr limit.
-Cancellation and failures terminate and reap the child process. Successful basic
-probe results are cached for five minutes with at most three media URLs.
+probes, with a 100-second process deadline for remote media and a 240-second
+deadline for media served by this runtime. The local deadline covers the torrent
+route's current worst-case startup budget: two 14-second initialization waits,
+then up to three 60-second stream-open, seek, and first-read waits. Like the
+upstream server, the HLS probe does not set FFprobe's per-read network timeout.
+Both limits retain the 4 MiB stdout and 64 KiB stderr caps. Cancellation and
+failures terminate and reap the child process. Successful basic probe results
+are cached for five minutes with at most three media URLs.
 
 Failures use `{"error":{"code":100,"message":"Failed to probe media: ..."}}`.
-Invalid input returns HTTP 400, concurrent-probe rejection returns 503, deadlines
-return 504, and process/metadata failures return 500. The upstream error table
-names probe failure code 100; its route contains a `PROBE_FAILED` typo that omits
-the code. The runtime uses the intended code. Code 20 belongs to initialization
+Invalid input returns HTTP 400, concurrent-probe rejection and temporary source
+failures return 503 with `Retry-After: 3`, deadlines return 504, and permanent
+process/metadata failures return 500. Temporary HTTP 503s and common network
+timeouts/resets reported by FFprobe are treated as retryable; the HLS converter
+preserves those probe statuses instead of wrapping them as generic 500s. FFprobe's
+diagnostic text is not included in responses. The upstream error table names
+probe failure code 100; its route contains a `PROBE_FAILED` typo that omits the
+code. The runtime uses the intended code. Code 20 belongs to initialization
 segment failure.
 
 The legacy `/probe` keeps its existing response model, execution limits, and

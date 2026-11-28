@@ -24,7 +24,7 @@ use tokio::sync::{Mutex, Notify, OnceCell, Semaphore, watch};
 use url::{Url, form_urlencoded};
 
 use crate::media_probe::{
-    HlsProbe, HlsSamples, HlsStream, probe_media, probe_samples, resolve_media_url,
+    HlsProbe, HlsSamples, HlsStream, ProbeError, probe_media, probe_samples, resolve_media_url,
     resolve_media_url_for_request,
 };
 
@@ -45,6 +45,7 @@ enum HlsError {
     Invalid(&'static str),
     Missing,
     Busy,
+    Probe(ProbeError),
     Cancelled,
     Failed(&'static str),
     Process(process::ProcessError),
@@ -52,19 +53,28 @@ enum HlsError {
 
 impl fmt::Display for HlsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Invalid(message) | Self::Failed(message) => message,
-            Self::Missing => "Track or segment not found",
-            Self::Busy => "HLS conversion is busy; try again later",
-            Self::Cancelled => "HLS converter is destroyed",
-            Self::Process(process::ProcessError::Unavailable) => "FFmpeg is unavailable",
-            Self::Process(process::ProcessError::Failed) => "FFmpeg could not convert the media",
-            Self::Process(process::ProcessError::TooLarge) => {
-                "Converted media exceeded the size limit"
+        match self {
+            Self::Invalid(message) | Self::Failed(message) => f.write_str(message),
+            Self::Probe(error) => write!(f, "{error}"),
+            Self::Missing => f.write_str("Track or segment not found"),
+            Self::Busy => f.write_str("HLS conversion is busy; try again later"),
+            Self::Cancelled => f.write_str("HLS converter is destroyed"),
+            Self::Process(process::ProcessError::Unavailable) => {
+                f.write_str("FFmpeg is unavailable")
             }
-            Self::Process(process::ProcessError::Timeout) => "FFmpeg conversion timed out",
-            Self::Process(process::ProcessError::Cancelled) => "HLS converter is destroyed",
-        })
+            Self::Process(process::ProcessError::Failed) => {
+                f.write_str("FFmpeg could not convert the media")
+            }
+            Self::Process(process::ProcessError::TooLarge) => {
+                f.write_str("Converted media exceeded the size limit")
+            }
+            Self::Process(process::ProcessError::Timeout) => {
+                f.write_str("FFmpeg conversion timed out")
+            }
+            Self::Process(process::ProcessError::Cancelled) => {
+                f.write_str("HLS converter is destroyed")
+            }
+        }
     }
 }
 
@@ -72,9 +82,30 @@ fn error_response(code: u32, operation: &str, error: HlsError) -> Response {
     let status = match error {
         HlsError::Missing => return StatusCode::NOT_FOUND.into_response(),
         HlsError::Busy => StatusCode::SERVICE_UNAVAILABLE,
+        HlsError::Probe(ProbeError::InvalidInput) => StatusCode::BAD_REQUEST,
+        HlsError::Probe(ProbeError::Busy | ProbeError::SourceUnavailable) => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        HlsError::Probe(ProbeError::Timeout) => StatusCode::GATEWAY_TIMEOUT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    (status, Json(json!({ "error": { "code": code, "message": format!("Failed to {operation}: {error}") } }))).into_response()
+    tracing::warn!(
+        operation,
+        status = status.as_u16(),
+        error = %error,
+        "HLS request failed"
+    );
+    let mut response = (status, Json(json!({ "error": { "code": code, "message": format!("Failed to {operation}: {error}") } }))).into_response();
+    if matches!(
+        error,
+        HlsError::Busy | HlsError::Probe(ProbeError::Busy | ProbeError::SourceUnavailable)
+    ) {
+        response.headers_mut().insert(
+            header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static("3"),
+        );
+    }
+    response
 }
 
 fn data_response(content_type: &'static str, bytes: impl Into<Bytes>) -> Response {
@@ -486,7 +517,7 @@ impl Converter {
             .get_or_try_init(|| async {
                 Box::pin(probe_media(&self.options.media_url, &self.base))
                     .await
-                    .map_err(|_| HlsError::Failed("Could not probe the media"))
+                    .map_err(HlsError::Probe)
             })
             => if *cancelled.borrow() { Err(HlsError::Cancelled) } else { result },
         _ = cancelled.changed() => Err(HlsError::Cancelled),
@@ -1605,6 +1636,19 @@ mod integration_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::header::RETRY_AFTER;
+
+    #[test]
+    fn unavailable_probe_errors_stay_retryable_through_the_converter() {
+        let response = error_response(
+            100,
+            "probe media",
+            HlsError::Probe(ProbeError::SourceUnavailable),
+        );
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[RETRY_AFTER], "3");
+    }
+
     #[test]
     fn vod_playlist_has_seekable_timeline_and_short_final_segment() {
         let segments = uniform_segments(9.25);

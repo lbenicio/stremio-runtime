@@ -3,7 +3,10 @@ use std::{ffi::OsString, fmt, process::Stdio, time::Duration};
 use axum::{
     Json,
     extract::{RawQuery, State},
-    http::{HeaderMap, StatusCode, header::HOST},
+    http::{
+        HeaderMap, HeaderValue, StatusCode,
+        header::{HOST, RETRY_AFTER},
+    },
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
@@ -42,6 +45,7 @@ struct Limits {
 pub(super) enum ProbeError {
     InvalidInput,
     Busy,
+    SourceUnavailable,
     Unavailable,
     ProcessFailed,
     OutputTooLarge,
@@ -55,6 +59,7 @@ impl fmt::Display for ProbeError {
         formatter.write_str(match self {
             Self::InvalidInput => "invalid HTTP(S) media URL or relative media path",
             Self::Busy => "media probing is busy; try again later",
+            Self::SourceUnavailable => "media source is temporarily unavailable",
             Self::Unavailable => "ffprobe is unavailable",
             Self::ProcessFailed => "ffprobe could not probe the media",
             Self::OutputTooLarge => "media metadata exceeded the limit",
@@ -78,6 +83,10 @@ impl IntoResponse for ProbeError {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "media probing is busy; try again later",
             ),
+            Self::SourceUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "media source is temporarily unavailable; retry shortly",
+            ),
             Self::Timeout => (StatusCode::GATEWAY_TIMEOUT, "media probing timed out"),
             Self::Unavailable => (StatusCode::INTERNAL_SERVER_ERROR, "ffprobe is unavailable"),
             Self::ProcessFailed => (
@@ -97,7 +106,14 @@ impl IntoResponse for ProbeError {
                 "media sample timing metadata is unavailable",
             ),
         };
-        (status, Json(json!({"error": message, "result": null}))).into_response()
+        let mut response =
+            (status, Json(json!({"error": message, "result": null}))).into_response();
+        if matches!(self, Self::Busy | Self::SourceUnavailable) {
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from_static("3"));
+        }
+        response
     }
 }
 
@@ -294,6 +310,15 @@ async fn read_limited(
 }
 
 async fn run_command(command: &mut Command, limits: Limits) -> Result<Vec<u8>, ProbeError> {
+    run_command_with_stderr(command, limits)
+        .await
+        .map(|(stdout, _)| stdout)
+}
+
+async fn run_command_with_stderr(
+    command: &mut Command,
+    limits: Limits,
+) -> Result<(Vec<u8>, Vec<u8>), ProbeError> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -313,12 +338,16 @@ async fn run_command(command: &mut Command, limits: Limits) -> Result<Vec<u8>, P
     })
     .await;
     match outcome {
-        Ok(Ok((stdout, _stderr, status))) => {
+        Ok(Ok((stdout, stderr, status))) => {
             guard.0.take(); // wait has already reaped the child.
             if status.success() {
-                Ok(stdout)
+                Ok((stdout, stderr))
             } else {
-                Err(ProbeError::ProcessFailed)
+                Err(if is_transient_source_error(&stderr) {
+                    ProbeError::SourceUnavailable
+                } else {
+                    ProbeError::ProcessFailed
+                })
             }
         }
         failed => {
@@ -329,6 +358,43 @@ async fn run_command(command: &mut Command, limits: Limits) -> Result<Vec<u8>, P
                 _ => unreachable!(),
             }
         }
+    }
+}
+
+fn is_transient_source_error(stderr: &[u8]) -> bool {
+    let stderr = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    [
+        "http error 503",
+        "503 service unavailable",
+        "server returned 5xx",
+        "connection timed out",
+        "operation timed out",
+        "resource temporarily unavailable",
+        "connection reset by peer",
+        "connection refused",
+        "network is unreachable",
+    ]
+    .iter()
+    .any(|message| stderr.contains(message))
+}
+
+#[cfg(test)]
+mod source_error_tests {
+    use super::is_transient_source_error;
+
+    #[test]
+    fn detects_retryable_http_and_network_failures_without_matching_bad_media() {
+        for stderr in [
+            b"[http] HTTP error 503 Service Unavailable".as_slice(),
+            b"Server returned 5XX Server Error reply",
+            b"Connection timed out",
+            b"Connection reset by peer",
+        ] {
+            assert!(is_transient_source_error(stderr));
+        }
+        assert!(!is_transient_source_error(
+            b"Invalid data found when processing input"
+        ));
     }
 }
 

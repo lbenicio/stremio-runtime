@@ -3,7 +3,10 @@ use std::{collections::BTreeMap, time::Instant};
 use axum::{
     Json,
     extract::{RawQuery, State},
-    http::{HeaderMap, StatusCode, header::HOST},
+    http::{
+        HeaderMap, HeaderValue, StatusCode,
+        header::{HOST, RETRY_AFTER},
+    },
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
@@ -12,14 +15,21 @@ use tokio::{process::Command, sync::Mutex};
 
 use super::{
     AppState, Limits, PROBE_SLOTS, ProbeError, ffprobe_executable, resolve_media_url,
-    resolve_media_url_for_request, run_command,
+    resolve_media_url_for_request, run_command_with_stderr,
 };
 
 const HLS_PROBE_LIMITS: Limits = Limits {
-    timeout: std::time::Duration::from_secs(60),
+    // Keep remote probes bounded without adding a shorter per-read socket
+    // timeout than the upstream server uses.
+    timeout: std::time::Duration::from_secs(100),
     stdout: 4 * 1024 * 1024,
     stderr: 64 * 1024,
 };
+// The torrent route can spend 2 * STREAM_INIT_TIMEOUT finding and initializing
+// a cold magnet, then up to three STREAM_OPEN_TIMEOUT intervals opening,
+// seeking, and reading the first bytes. Keep a process-level cap above that
+// budget, matching upstream's lack of an ffprobe socket read timeout.
+const LOCAL_HLS_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(240);
 const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 static CACHE: Mutex<Vec<(String, Instant, HlsProbe)>> = Mutex::const_new(Vec::new());
 
@@ -96,17 +106,23 @@ pub(crate) struct HlsSample {
 pub(crate) fn error_response(error: ProbeError) -> Response {
     let status = match error {
         ProbeError::InvalidInput => StatusCode::BAD_REQUEST,
-        ProbeError::Busy => StatusCode::SERVICE_UNAVAILABLE,
+        ProbeError::Busy | ProbeError::SourceUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         ProbeError::Timeout => StatusCode::GATEWAY_TIMEOUT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     // Upstream names code 100 PROBE_MEDIA_FAILED, but its handler accidentally
     // references PROBE_FAILED and drops the code. Preserve the intended identifier.
-    (
+    let mut response = (
         status,
         Json(json!({"error": {"code": 100, "message": format!("Failed to probe media: {error}")}})),
     )
-        .into_response()
+        .into_response();
+    if matches!(error, ProbeError::Busy | ProbeError::SourceUnavailable) {
+        response
+            .headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from_static("3"));
+    }
+    response
 }
 
 pub(crate) async fn hls_probe(
@@ -126,7 +142,10 @@ pub(crate) async fn hls_probe(
     };
     let mut result = match probe_media(url.as_str(), &base).await {
         Ok(result) => result,
-        Err(error) => return error_response(error),
+        Err(error) => {
+            tracing::warn!(error = %error, "HLS media probe failed");
+            return error_response(error);
+        }
     };
     if crate::query_values(raw_query.as_deref(), "samples")
         .iter()
@@ -134,7 +153,10 @@ pub(crate) async fn hls_probe(
     {
         result.samples = match super::samples::probe_samples(&url, &result).await {
             Ok(samples) => samples,
-            Err(error) => return error_response(error),
+            Err(error) => {
+                tracing::warn!(error = %error, "HLS sample probe failed");
+                return error_response(error);
+            }
         };
     }
     Json(result).into_response()
@@ -155,18 +177,38 @@ pub(crate) async fn probe_media(input: &str, base: &str) -> Result<HlsProbe, Pro
         "-v", "error", "-hide_banner", "-of", "json",
         "-show_entries", "stream=index,bit_rate,max_bit_rate,codec_type,codec_name,start_time,start_pts,r_frame_rate,sample_rate,channels,channel_layout,time_base,has_b_frames,nb_frames,width,height,color_space,color_transfer,color_primaries,codec_tag_string,extradata_size:stream_tags=title,language,duration,bps,number_of_bytes,filename,mimetype:format=format_name,duration,bit_rate,max_bit_rate",
         "-protocol_whitelist", "http,https,tcp,tls,crypto",
-        "-rw_timeout", "10000000", "-analyzeduration", "10000000", "-probesize", "10000000",
+        "-analyzeduration", "10000000", "-probesize", "10000000",
         "-i", url.as_str(),
     ]);
     #[cfg(windows)]
     command.creation_flags(0x0800_0000);
-    let output = run_command(&mut command, HLS_PROBE_LIMITS).await?;
+    let limits = if is_runtime_media_url(&url, base) {
+        Limits {
+            timeout: LOCAL_HLS_PROBE_TIMEOUT,
+            ..HLS_PROBE_LIMITS
+        }
+    } else {
+        HLS_PROBE_LIMITS
+    };
+    let (output, _stderr) = run_command_with_stderr(&mut command, limits).await?;
     let result = map_hls_metadata(&output)?;
     let mut cache = CACHE.lock().await;
     cache.retain(|(key, _, _)| key != url.as_str());
     cache.insert(0, (url.to_string(), Instant::now(), result.clone()));
     cache.truncate(3);
     Ok(result)
+}
+
+fn is_runtime_media_url(url: &url::Url, base: &str) -> bool {
+    let Ok(base) = url::Url::parse(base) else {
+        return false;
+    };
+    url.scheme() == base.scheme()
+        && url
+            .host_str()
+            .zip(base.host_str())
+            .is_some_and(|(url_host, base_host)| url_host.eq_ignore_ascii_case(base_host))
+        && url.port_or_known_default() == base.port_or_known_default()
 }
 
 fn number(value: Option<&Value>) -> Option<f64> {
@@ -348,6 +390,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_probe_deadline_exceeds_the_torrent_stream_startup_budget() {
+        let stream_startup = 2 * crate::STREAM_INIT_TIMEOUT + 3 * crate::STREAM_OPEN_TIMEOUT;
+        assert!(LOCAL_HLS_PROBE_TIMEOUT > stream_startup);
+        assert!(!is_runtime_media_url(
+            &url::Url::parse("http://media.example/video.mkv").unwrap(),
+            "http://127.0.0.1:11470"
+        ));
+        assert!(is_runtime_media_url(
+            &url::Url::parse("http://127.0.0.1:11470/abc/0").unwrap(),
+            "http://127.0.0.1:11470"
+        ));
+    }
+
+    #[test]
     fn hls_metadata_uses_upstream_names_type_ordinals_and_rich_track_fields() {
         let metadata = json!({
             "format": {"format_name":"matroska,webm","duration":"12.345","bit_rate":"8000000"},
@@ -430,5 +486,8 @@ mod tests {
             error_response(ProbeError::Timeout).status(),
             StatusCode::GATEWAY_TIMEOUT
         );
+        let unavailable = error_response(ProbeError::SourceUnavailable);
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(unavailable.headers()[RETRY_AFTER], "3");
     }
 }
