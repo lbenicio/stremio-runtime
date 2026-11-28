@@ -76,6 +76,16 @@ Missing tools return JSON errors; the runtime never downloads executables at sta
 See [HLSv2 probe API](docs/hlsv2-api.md) and [HLSv2 playback](docs/hlsv2-playback.md)
 for the media contract, copying rules, and limits.
 
+### Ranked torrent metainfo prefetch
+
+`stremio-worker` continuously uses Cinemeta/TMDB rankings to choose movies and shows, searches
+for their torrent hashes, fetches and verifies metainfo, and writes it directly to PostgreSQL.
+Set the same `DATABASE_URL` and Redis connection settings on the worker and runtime. The worker
+writes verified info dictionaries to Redis and PostgreSQL. The runtime checks Redis first, then
+PostgreSQL, before starting DHT resolution; uncached hashes still use the normal torrent path.
+PostgreSQL is persistent storage and the source of truth. Redis is a 7-day hot cache that can be
+recreated from PostgreSQL. No client change or separate torrent service is required.
+
 ---
 
 ## Stremio Service Endpoint Map
@@ -186,6 +196,7 @@ Legend: ✅ Done · ⚠️ Stub (route exists, returns empty/null) · ❌ TODO
 - `src/main.rs` — process bootstrap, shared types, router wiring, and crate-root includes.
 - `src/runtime/settings.rs` — settings persistence, defaults, cache-size helpers, and interface discovery.
 - `src/runtime/local_addon.rs` — local addon catalog/meta/stream handling, file discovery, filename parsing, and Cinemeta matching.
+- `src/runtime/torrent_service.rs` — torrent handle lifecycle, background magnet resolution, and worker-populated metainfo cache reads.
 - `src/runtime/proxy.rs` — `/proxy` option parsing, redirect handling, header forwarding, and playlist rewriting.
 - `src/runtime/opensub.rs` — `/opensubHash` range fetching and OpenSubtitles hash calculation.
 - `src/runtime/subtitles.rs` — subtitle proxying, cue parsing/rendering, offset support, and tracks response.

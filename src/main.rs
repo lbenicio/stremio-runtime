@@ -34,9 +34,13 @@ use librqbit::{
 };
 use librqbit_core::torrent_metainfo::torrent_from_bytes;
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
+use redis::{
+    AsyncCommands, ConnectionAddr, IntoConnectionInfo, RedisConnectionInfo, aio::ConnectionManager,
+};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
@@ -64,6 +68,8 @@ const CREATE_METADATA_GRACE: Duration = Duration::from_millis(1500);
 const MULTI_USER_ENGINE_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 const ENGINE_CLEANUP_INTERVAL: Duration = Duration::from_secs(1);
 const CACHE_REAPER_INTERVAL: Duration = Duration::from_secs(60);
+const TORRENT_METADATA_REDIS_PREFIX: &str = "stremio:torrent-info:";
+const TORRENT_METADATA_REDIS_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 
 // ── Streaming window tuning ───────────────────────────────────────────────────
 // How far ahead of the read cursor the download scheduler should prioritise.
@@ -161,6 +167,8 @@ struct TorrentService {
     torrent_owners: RwLock<HashMap<String, HashSet<String>>>,
     cache_dir: PathBuf,
     settings: Arc<SettingsStore>,
+    metadata_pool: Option<PgPool>,
+    metadata_redis: Option<ConnectionManager>,
     known_cache_dirs: RwLock<HashSet<PathBuf>>,
     output_folders: RwLock<HashMap<String, PathBuf>>,
 }
@@ -477,6 +485,7 @@ async fn main() -> anyhow::Result<()> {
              Environment:\n  STREMIO_SERVICE_PORT   HTTP port (default 11470)\n  \
              STREMIO_FFMPEG_PATH    FFmpeg executable (otherwise beside runtime or on PATH)\n  \
              STREMIO_FFPROBE_PATH   FFprobe executable (otherwise beside runtime or on PATH)\n  \
+             DATABASE_URL           PostgreSQL URL for the worker's torrent metainfo cache\n  \
              APP_PATH              Runtime settings and data directory\n\n\
              Desktop playback uses MPV. Browser conversion uses the bundled FFmpeg tools.",
             env!("CARGO_PKG_VERSION")
@@ -519,6 +528,8 @@ async fn main() -> anyhow::Result<()> {
     let cache_dir = tokio::fs::canonicalize(cache_dir)
         .await
         .context("resolving cache directory")?;
+    let torrent_metadata_pool = torrent_metadata_pool_from_env();
+    let torrent_metadata_redis = torrent_metadata_redis_from_env().await;
 
     let trackers = default_tracker_urls();
 
@@ -575,6 +586,8 @@ async fn main() -> anyhow::Result<()> {
         known_cache_dirs: RwLock::new(HashSet::from([cache_dir.clone()])),
         cache_dir,
         settings: settings.clone(),
+        metadata_pool: torrent_metadata_pool,
+        metadata_redis: torrent_metadata_redis,
         output_folders: RwLock::new(HashMap::new()),
     });
 
@@ -1253,6 +1266,8 @@ mod tests {
             cache_dir: std::fs::canonicalize(&initial_cache).unwrap(),
             settings: settings.clone(),
             known_cache_dirs: RwLock::new(HashSet::new()),
+            metadata_pool: None,
+            metadata_redis: None,
             output_folders: RwLock::new(HashMap::new()),
         };
         fn torrent(name: &str) -> Bytes {

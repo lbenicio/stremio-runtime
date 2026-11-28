@@ -9,6 +9,14 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ### Added
 
+- A continuous `stremio-worker` crawler for all Cinemeta Popular pages and optional TMDB Popular
+  and daily/weekly Trending rankings, with PostgreSQL persistence.
+- Ranked torrent prefetch: the worker searches for hashes, fetches and verifies torrent metainfo
+  directly from providers or the BitTorrent swarm, then stores it in PostgreSQL. The runtime
+  checks Redis and then PostgreSQL for cached metainfo before DHT resolution; no separate torrent
+  service is needed.
+- The worker and runtime share a Redis hot cache for verified torrent info dictionaries, backed by
+  PostgreSQL as the persistent source of truth.
 - A multi-stage Docker image and Compose setup for the multi-user runtime, with FFmpeg and
   FFprobe included and the service running as a non-root user.
 - Raspberry Pi 4 V4L2 H.264 acceleration discovery and transcoding through the

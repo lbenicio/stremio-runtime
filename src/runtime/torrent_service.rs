@@ -171,6 +171,35 @@ impl TorrentService {
             return Ok(Some(handle));
         }
 
+        if let Some(info_dict) = self.load_cached_info_dict(&info_hash).await {
+            let bytes = torrent_metainfo_from_info_dict(&info_dict);
+            match torrent_from_bytes(&bytes) {
+                Ok(torrent) if torrent.info_hash.as_string() == info_hash => {
+                    match self.add_torrent_bytes(bytes).await {
+                        Ok(handle) => {
+                            info!(info_hash, "loaded torrent metainfo from shared cache");
+                            return Ok(Some(handle));
+                        }
+                        Err(error) => warn!(
+                            info_hash,
+                            error = %error.0,
+                            "cached torrent metainfo could not be loaded; falling back to magnet resolution"
+                        ),
+                    }
+                }
+                Ok(torrent) => warn!(
+                    info_hash,
+                    cached_info_hash = %torrent.info_hash.as_string(),
+                    "cached torrent metainfo hash mismatch; falling back to magnet resolution"
+                ),
+                Err(error) => warn!(
+                    info_hash,
+                    error = %error,
+                    "cached torrent metainfo is invalid; falling back to magnet resolution"
+                ),
+            }
+        }
+
         let should_start = self.pending_magnets.write().await.insert(info_hash.clone());
         if should_start {
             let service = Arc::clone(self);
@@ -206,6 +235,70 @@ impl TorrentService {
         }
 
         Ok(None)
+    }
+
+    async fn load_cached_info_dict(&self, info_hash: &str) -> Option<Vec<u8>> {
+        let key = format!("{TORRENT_METADATA_REDIS_PREFIX}{info_hash}");
+        if let Some(manager) = &self.metadata_redis {
+            let mut connection = manager.clone();
+            match timeout(
+                Duration::from_millis(250),
+                connection.get::<_, Option<Vec<u8>>>(&key),
+            )
+            .await
+            {
+                Ok(Ok(Some(info_dict))) => {
+                    debug!(info_hash, "loaded torrent metainfo from Redis cache");
+                    return Some(info_dict);
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => warn!(info_hash, error = %error, "Redis torrent metainfo cache lookup failed"),
+                Err(_) => warn!(info_hash, "Redis torrent metainfo cache lookup timed out"),
+            }
+        }
+
+        let pool = self.metadata_pool.as_ref()?;
+        let info_hash_bytes = match decode_hex(info_hash) {
+            Ok(bytes) if bytes.len() == 20 => bytes,
+            _ => return None,
+        };
+        let query = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT info_dict FROM torrent_metadata WHERE info_hash = $1",
+        )
+        .bind(info_hash_bytes.as_ref())
+        .fetch_optional(pool);
+
+        match timeout(Duration::from_secs(3), query).await {
+            Ok(Ok(Some(info_dict))) => {
+                if let Some(manager) = &self.metadata_redis {
+                    let mut connection = manager.clone();
+                    match timeout(
+                        Duration::from_millis(250),
+                        connection.set_ex::<_, _, ()>(
+                            &key,
+                            info_dict.as_slice(),
+                            TORRENT_METADATA_REDIS_TTL_SECS,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => warn!(info_hash, error = %error, "could not warm Redis torrent metainfo cache"),
+                        Err(_) => warn!(info_hash, "warming Redis torrent metainfo cache timed out"),
+                    }
+                }
+                Some(info_dict)
+            }
+            Ok(Ok(None)) => None,
+            Ok(Err(error)) => {
+                warn!(info_hash, error = %error, "torrent metainfo cache lookup failed");
+                None
+            }
+            Err(_) => {
+                warn!(info_hash, "torrent metainfo cache lookup timed out");
+                None
+            }
+        }
     }
 
     async fn select_file(
@@ -677,6 +770,104 @@ impl TorrentService {
         active.extend(self.output_folders.read().await.keys().cloned());
         active
     }
+}
+
+fn torrent_metadata_pool_from_env() -> Option<PgPool> {
+    let database_url = match std::env::var("DATABASE_URL") {
+        Ok(value) if !value.trim().is_empty() => value,
+        Ok(_) | Err(std::env::VarError::NotPresent) => {
+            info!("DATABASE_URL is not set; worker torrent metainfo cache is disabled");
+            return None;
+        }
+        Err(error) => {
+            warn!(error = %error, "could not read DATABASE_URL; worker torrent metainfo cache is disabled");
+            return None;
+        }
+    };
+
+    match PgPoolOptions::new()
+        .max_connections(10)
+        .acquire_timeout(Duration::from_secs(3))
+        .connect_lazy(&database_url)
+    {
+        Ok(pool) => {
+            info!("PostgreSQL torrent metainfo cache enabled");
+            Some(pool)
+        }
+        Err(error) => {
+            warn!(error = %error, "invalid DATABASE_URL; worker torrent metainfo cache is disabled");
+            None
+        }
+    }
+}
+
+async fn torrent_metadata_redis_from_env() -> Option<ConnectionManager> {
+    let host = match std::env::var("REDIS_HOST") {
+        Ok(host) if !host.trim().is_empty() => host,
+        Ok(_) | Err(std::env::VarError::NotPresent) => {
+            info!("REDIS_HOST is not set; Redis torrent metainfo cache is disabled");
+            return None;
+        }
+        Err(error) => {
+            warn!(error = %error, "could not read REDIS_HOST; Redis torrent metainfo cache is disabled");
+            return None;
+        }
+    };
+    let port = std::env::var("REDIS_PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(6379);
+    let db = std::env::var("REDIS_DB")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0);
+    let mut redis_settings = RedisConnectionInfo::default().set_db(db);
+    if let Ok(username) = std::env::var("REDIS_USERNAME") {
+        if !username.is_empty() {
+            redis_settings = redis_settings.set_username(username);
+        }
+    }
+    if let Ok(password) = std::env::var("REDIS_PASSWORD") {
+        if !password.is_empty() {
+            redis_settings = redis_settings.set_password(password);
+        }
+    }
+    let address = ConnectionAddr::Tcp(host, port).into_connection_info();
+    let client = match address {
+        Ok(address) => match redis::Client::open(address.set_redis_settings(redis_settings)) {
+            Ok(client) => client,
+            Err(error) => {
+                warn!(error = %error, "invalid Redis configuration; Redis torrent metainfo cache is disabled");
+                return None;
+            }
+        },
+        Err(error) => {
+            warn!(error = %error, "invalid Redis address; Redis torrent metainfo cache is disabled");
+            return None;
+        }
+    };
+    match timeout(Duration::from_secs(3), ConnectionManager::new(client)).await {
+        Ok(Ok(connection)) => {
+            info!("Redis torrent metainfo cache enabled");
+            Some(connection)
+        }
+        Ok(Err(error)) => {
+            warn!(error = %error, "could not connect to Redis; Redis torrent metainfo cache is disabled");
+            None
+        }
+        Err(_) => {
+            warn!("Redis connection timed out; Redis torrent metainfo cache is disabled");
+            None
+        }
+    }
+}
+
+fn torrent_metainfo_from_info_dict(info_dict: &[u8]) -> Bytes {
+    let mut metainfo = Vec::with_capacity(info_dict.len() + 9);
+    metainfo.extend_from_slice(b"d4:info");
+    metainfo.extend_from_slice(info_dict);
+    metainfo.push(b'e');
+    Bytes::from(metainfo)
 }
 
 async fn collect_cache_entries(

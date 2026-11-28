@@ -290,7 +290,7 @@ jobs:
   docker:
     needs: [prepare, build]
     if: needs.prepare.outputs.publish == 'true'
-    name: Publish multi-architecture Docker image
+    name: Publish multi-architecture Docker images
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -303,7 +303,7 @@ jobs:
       - name: Resolve image references
         id: image
         run: |
-          echo "ghcr_image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          echo "ghcr_image=ghcr.io/lbenicio/stremio-server" >> "$GITHUB_OUTPUT"
           echo "dockerhub_image=docker.io/lbenicio/stremio-server" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-qemu-action@v3
         with:
@@ -341,6 +341,37 @@ jobs:
           labels: ${{ steps.metadata.outputs.labels }}
           cache-from: type=gha,scope=stremio-runtime-release
           cache-to: type=gha,scope=stremio-runtime-release,mode=max
+      - name: Read worker image version
+        id: worker-version
+        shell: python
+        run: |
+          import os, tomllib
+          from pathlib import Path
+          version = tomllib.loads(Path("worker/Cargo.toml").read_text())["package"]["version"]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"version={version}\n")
+      - name: Prepare worker image tags and labels
+        id: worker-metadata
+        uses: docker/metadata-action@v5
+        with:
+          images: |
+            ghcr.io/lbenicio/stremio-worker
+            docker.io/lbenicio/stremio-worker
+          tags: |
+            type=raw,value=${{ steps.worker-version.outputs.version }}
+            type=raw,value=${{ needs.prepare.outputs.version }}
+            type=raw,value=latest
+      - name: Build and publish worker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: worker/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.worker-metadata.outputs.tags }}
+          labels: ${{ steps.worker-metadata.outputs.labels }}
+          cache-from: type=gha,scope=stremio-worker-release
+          cache-to: type=gha,scope=stremio-worker-release,mode=max
 
   release:
     needs: [prepare, build, docker]
