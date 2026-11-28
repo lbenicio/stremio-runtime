@@ -51,6 +51,22 @@ jobs:
         with:
           platforms: arm64
       - uses: docker/setup-buildx-action@v3
+      - name: Select available registries
+        id: registries
+        shell: python
+        env:
+          IMAGE: ${{ matrix.image }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          import os
+          images = [f"ghcr.io/lbenicio/{os.environ['IMAGE']}"]
+          dockerhub_available = bool(os.environ.get("DOCKERHUB_USERNAME") and os.environ.get("DOCKERHUB_TOKEN"))
+          if dockerhub_available:
+              images.append(f"docker.io/lbenicio/{os.environ['IMAGE']}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write("images<<IMAGE_LIST\n" + "\n".join(images) + "\nIMAGE_LIST\n")
+              output.write(f"dockerhub_available={str(dockerhub_available).lower()}\n")
       - name: Read worker version
         id: worker-version
         if: matrix.component == 'worker' && github.event_name != 'pull_request'
@@ -69,7 +85,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - name: Log in to Docker Hub
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && steps.registries.outputs.dockerhub_available == 'true'
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -78,9 +94,7 @@ jobs:
         id: metadata
         uses: docker/metadata-action@v5
         with:
-          images: |
-            ghcr.io/lbenicio/${{ matrix.image }}
-            docker.io/lbenicio/${{ matrix.image }}
+          images: ${{ steps.registries.outputs.images }}
           tags: |
             type=sha,prefix=sha-,format=long
             type=raw,value=${{ steps.worker-version.outputs.version }},enable=${{ steps.worker-version.outputs.version != '' }}
